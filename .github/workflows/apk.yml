@@ -1,52 +1,162 @@
 name: Build Android APK
 on:
   push:
-    branches: [ main, master ]
+    paths: [ '.github/workflows/apk.yml' ]
   workflow_dispatch:
+env:
+  SERVER_URL: http://78.154.103.52:10266
 jobs:
   build-apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: '17' }
-      - uses: subosito/flutter-action@v2
-        with: { channel: stable, cache: true }
-      - name: Unzip project (any zip name)
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.11.1' }
+      - name: Write the Android app (no zip needed)
         run: |
-          shopt -s nullglob nocaseglob
-          for z in *.zip; do unzip -qo "$z" -d src; done
-          PUB=$(find . -name pubspec.yaml -not -path "./.git/*" | head -n 1)
-          if [ -z "$PUB" ]; then
-            echo "::error::No zip with the Flutter project found. Upload Khmer_Dub_Clean.zip to the repository."
-            ls -la
-            exit 1
-          fi
-          echo "APP_DIR=$(dirname "$PUB")" >> "$GITHUB_ENV"
-      - name: Create Android files
-        run: |
-          cd "$APP_DIR"
-          rm -f android/app/build.gradle
-          flutter create . --platforms=android --org com.khmerdub --project-name khmer_dub_studio
-          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts
-      - name: Compile all plugins with Android SDK 36
-        run: |
-          cd "$APP_DIR/android"
-          printf '%s\n' \
-            'subprojects { p ->' \
-            '    p.afterEvaluate {' \
-            '        if (p.hasProperty("android")) { p.android.compileSdk = 36 }' \
-            '    }' \
-            '}' > fix-sdk.gradle
-          # must be first, before the template's evaluationDependsOn(":app")
-          sed -i '1i apply(from = "fix-sdk.gradle")' build.gradle.kts
-          cat fix-sdk.gradle build.gradle.kts
+          mkdir -p apk/app/src/main/java/com/khmerdub/web
+          cat > apk/settings.gradle <<'END_OF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          END_OF_FILE
+          cat > apk/app/build.gradle <<'END_OF_FILE'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.khmerdub.web'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.khmerdub.web'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  buildConfigField 'String', 'SERVER_URL', "\"${System.getenv('SERVER_URL')}\""
+              }
+              buildFeatures { buildConfig true }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          END_OF_FILE
+          cat > apk/app/src/main/AndroidManifest.xml <<'END_OF_FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="Khmer Dub" android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          END_OF_FILE
+          cat > apk/app/src/main/java/com/khmerdub/web/MainActivity.java <<'END_OF_FILE'
+          package com.khmerdub.web;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private ValueCallback<Uri[]> picker;
+              private OutputStream out;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  web = new WebView(this);
+                  web.setFitsSystemWindows(true);
+                  setContentView(web);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.getSettings().setMediaPlaybackRequiresUserGesture(false);
+                  web.addJavascriptInterface(this, "Saver");
+                  final String home = BuildConfig.SERVER_URL;
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          if (Uri.parse(home).getAuthority().equals(u.getAuthority())) return false;
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception ignored) { }
+                          return true;
+                      }
+                      @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                          if (!r.isForMainFrame()) return;
+                          v.loadDataWithBaseURL(null, "<meta name=viewport content='width=device-width'>"
+                              + "<h3 style='text-align:center;margin-top:40vh'>ភ្ជាប់ server មិនបាន<br>"
+                              + "<a href='" + home + "'>សាកម្តងទៀត</a></h3>", "text/html", "utf-8", null);
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (picker != null) picker.onReceiveValue(null);
+                          picker = cb;
+                          try { startActivityForResult(p.createIntent(), 1); }
+                          catch (Exception e) { picker = null; return false; }
+                          return true;
+                      }
+                  });
+                  // the page makes its MP4/SRT/WAV as blob: links, so read them in pieces and save to Downloads
+                  web.setDownloadListener((url, agent, disposition, mime, length) -> {
+                      if (!url.startsWith("blob:")) {
+                          startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                          return;
+                      }
+                      web.evaluateJavascript("(async()=>{const b=await (await fetch('" + url + "')).blob();"
+                          + "Saver.begin(b.type);for(let i=0;i<b.size;i+=524288){const s=await new Promise(ok=>{"
+                          + "const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]);"
+                          + "r.readAsDataURL(b.slice(i,i+524288))});Saver.chunk(s)}Saver.end()})()", null);
+                  });
+                  web.loadUrl(home);
+              }
+
+              @JavascriptInterface public void begin(String mime) {
+                  try {
+                      String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+                      if (ext == null) ext = mime.contains("wav") ? "wav" : "srt";
+                      ContentValues c = new ContentValues();
+                      c.put(MediaStore.Downloads.DISPLAY_NAME, "khmer_" + System.currentTimeMillis() + "." + ext);
+                      out = getContentResolver().openOutputStream(
+                          getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c));
+                  } catch (Exception e) { toast("រក្សាទុកមិនបាន"); }
+              }
+
+              @JavascriptInterface public void chunk(String data) {
+                  try { out.write(Base64.decode(data, Base64.DEFAULT)); } catch (Exception e) { out = null; }
+              }
+
+              @JavascriptInterface public void end() {
+                  try { out.close(); toast("បានរក្សាទុកក្នុង Downloads"); }
+                  catch (Exception e) { toast("រក្សាទុកមិនបាន"); }
+              }
+
+              private void toast(String text) {
+                  runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
+              }
+
+              @Override protected void onActivityResult(int code, int result, Intent data) {
+                  if (code == 1 && picker != null) {
+                      picker.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+                      picker = null;
+                  }
+              }
+
+              @Override public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+              }
+          }
+          END_OF_FILE
       - name: Build APK
-        run: |
-          cd "$APP_DIR"
-          flutter pub get
-          flutter build apk --release --split-per-abi
+        run: gradle -p apk :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: Khmer-Dub-Studio-APK
-          path: ${{ env.APP_DIR }}/build/app/outputs/flutter-apk/*.apk
+          name: Khmer-Dub-APK
+          path: apk/app/build/outputs/apk/debug/*.apk
