@@ -12,19 +12,41 @@ jobs:
         with: { distribution: temurin, java-version: '17' }
       - uses: subosito/flutter-action@v2
         with: { channel: stable, cache: true }
-      - name: Unzip project
-        run: unzip -qo Khmer_Dub_Clean.zip
-      - name: Create Android files
-        working-directory: android_flutter
+      - name: Unzip project (any zip name)
         run: |
+          shopt -s nullglob nocaseglob
+          for z in *.zip; do unzip -qo "$z" -d src; done
+          PUB=$(find . -name pubspec.yaml -not -path "./.git/*" | head -n 1)
+          if [ -z "$PUB" ]; then
+            echo "::error::No zip with the Flutter project found. Upload Khmer_Dub_Clean.zip to the repository."
+            ls -la
+            exit 1
+          fi
+          echo "APP_DIR=$(dirname "$PUB")" >> "$GITHUB_ENV"
+      - name: Create Android files
+        run: |
+          cd "$APP_DIR"
+          rm -f android/app/build.gradle
           flutter create . --platforms=android --org com.khmerdub --project-name khmer_dub_studio
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts
-      - name: Build APK
-        working-directory: android_flutter
+      - name: Compile all plugins with Android SDK 36
         run: |
+          cd "$APP_DIR/android"
+          printf '%s\n' \
+            'subprojects { p ->' \
+            '    p.afterEvaluate {' \
+            '        if (p.hasProperty("android")) { p.android.compileSdk = 36 }' \
+            '    }' \
+            '}' > fix-sdk.gradle
+          # must be first, before the template's evaluationDependsOn(":app")
+          sed -i '1i apply(from = "fix-sdk.gradle")' build.gradle.kts
+          cat fix-sdk.gradle build.gradle.kts
+      - name: Build APK
+        run: |
+          cd "$APP_DIR"
           flutter pub get
           flutter build apk --release --split-per-abi
       - uses: actions/upload-artifact@v4
         with:
           name: Khmer-Dub-Studio-APK
-          path: android_flutter/build/app/outputs/flutter-apk/*.apk
+          path: ${{ env.APP_DIR }}/build/app/outputs/flutter-apk/*.apk
