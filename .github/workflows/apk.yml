@@ -41,7 +41,11 @@ jobs:
           cat > apk/app/src/main/AndroidManifest.xml <<'END_OF_FILE'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET"/>
-              <application android:label="Khmer Dub" android:usesCleartextTraffic="true"
+              <application
+                  android:label="សម្រាយរឿង AI"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:usesCleartextTraffic="true"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true"
                       android:configChanges="orientation|screenSize|keyboardHidden">
@@ -154,6 +158,77 @@ jobs:
               }
           }
           END_OF_FILE
+      - name: Generate APK logo from server
+        run: |
+          python3 -m pip install -q pillow
+          python3 - <<'END_OF_PY'
+          import os, re, base64, io, math, urllib.request
+          from PIL import Image, ImageDraw
+
+          res_dir = "apk/app/src/main/res"
+          url = os.environ.get("SERVER_URL", "").rstrip("/") + "/"
+          logo = None
+          try:
+              html = urllib.request.urlopen(url, timeout=20).read().decode("utf-8", "ignore")
+              m = re.search(r'\.app-logo\s*\{\s*background:\s*url\((?:["\']?)data:image/(?:webp|png|jpeg|jpg);base64,([A-Za-z0-9+/=]+)', html)
+              if m:
+                  logo = Image.open(io.BytesIO(base64.b64decode(m.group(1)))).convert("RGBA")
+                  bbox = logo.getbbox()
+                  if bbox:
+                      logo = logo.crop(bbox)
+                  print("Loaded logo from server:", logo.size)
+          except Exception as e:
+              print("Warning: could not fetch logo from server:", e)
+
+          def make_bg(size):
+              bg = Image.new("RGBA", (size, size), (4, 30, 22, 255))
+              px = bg.load()
+              cx, cy = size * 0.5, size * 0.46
+              max_d = math.hypot(size * 0.62, size * 0.62)
+              for y in range(size):
+                  for x in range(size):
+                      d = min(1.0, math.hypot(x - cx, y - cy) / max_d)
+                      px[x, y] = (int(15*(1-d)+3*d), int(107*(1-d)+24*d), int(78*(1-d)+18*d), 255)
+              return bg
+
+          def fit_logo(size, scale):
+              fg = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+              if logo:
+                  max_dim = int(size * scale)
+                  lw, lh = logo.size
+                  r = min(max_dim / lw, max_dim / lh)
+                  nw, nh = max(1, int(lw * r)), max(1, int(lh * r))
+                  fg.alpha_composite(logo.resize((nw, nh), Image.Resampling.LANCZOS), ((size - nw)//2, (size - nh)//2))
+              else:
+                  d = ImageDraw.Draw(fg)
+                  d.polygon([(int(size*0.36), int(size*0.28)), (int(size*0.36), int(size*0.72)), (int(size*0.74), int(size*0.50))], fill=(255, 255, 255, 255))
+              return fg
+
+          def make_round(img):
+              s = img.size[0]
+              mask = Image.new("L", (s, s), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, s-1, s-1), fill=255)
+              out = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+              out.paste(img, (0, 0), mask)
+              return out
+
+          master = Image.alpha_composite(make_bg(512), fit_logo(512, 0.84))
+          master_round = make_round(master)
+          for folder, sz in [("mipmap-mdpi", 48), ("mipmap-hdpi", 72), ("mipmap-xhdpi", 96), ("mipmap-xxhdpi", 144), ("mipmap-xxxhdpi", 192)]:
+              p = os.path.join(res_dir, folder)
+              os.makedirs(p, exist_ok=True)
+              master.resize((sz, sz), Image.Resampling.LANCZOS).save(os.path.join(p, "ic_launcher.png"), "PNG")
+              master_round.resize((sz, sz), Image.Resampling.LANCZOS).save(os.path.join(p, "ic_launcher_round.png"), "PNG")
+
+          os.makedirs(os.path.join(res_dir, "drawable-xxxhdpi"), exist_ok=True)
+          fit_logo(432, 0.66).save(os.path.join(res_dir, "drawable-xxxhdpi", "ic_launcher_foreground.png"), "PNG")
+          os.makedirs(os.path.join(res_dir, "mipmap-anydpi-v26"), exist_ok=True)
+          xml = '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/ic_launcher_background"/>\n    <foreground android:drawable="@drawable/ic_launcher_foreground"/>\n</adaptive-icon>\n'
+          open(os.path.join(res_dir, "mipmap-anydpi-v26", "ic_launcher.xml"), "w").write(xml)
+          open(os.path.join(res_dir, "mipmap-anydpi-v26", "ic_launcher_round.xml"), "w").write(xml)
+          os.makedirs(os.path.join(res_dir, "values"), exist_ok=True)
+          open(os.path.join(res_dir, "values", "ic_launcher_background.xml"), "w").write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#062B20</color>\n</resources>\n')
+          END_OF_PY
       - name: Build APK
         run: gradle -p apk :app:assembleDebug
       - uses: actions/upload-artifact@v4
